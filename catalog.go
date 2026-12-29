@@ -5,9 +5,11 @@ import (
 	"html"
 	"maps"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -62,7 +64,7 @@ type Group struct {
 	Description Text   `json:"description"`
 	Action      string `json:"action"`
 	Cron        string `json:"cron"`
-	Status      string `json:"status"`
+	Status      Status `json:"status"`
 	Feeds       []Feed `json:"feeds"`
 }
 
@@ -80,13 +82,51 @@ type Feed struct {
 	Delist     string            `json:"delist"`
 	Donate     string            `json:"donate"`
 	Register   string            `json:"register"`
-	Status     string            `json:"status"`
+	Status     Status            `json:"status"`
 	Script     string            `json:"script"`
 	Credential string            `json:"credential"`
 	Basic      []string          `json:"basic"`
 	Headers    map[string]string `json:"headers"`
 	Alternate  []Feed            `json:"alternate"`
+	IncludedIn []string          `json:"included_in"` // the IDs of the feeds and alternates that contain this very list
+	Facts
 }
+
+// Facts are what a user should know of a feed before they choose it, written by hand. One that is not there is not known. An alternate has
+// those of its feed and names none.
+type Facts struct {
+	Method            Method        `json:"method"` // how the list is made
+	FirstPublished    string        `json:"first_published"`
+	FirstPublishedURL string        `json:"first_published_url"` // says so
+	UpdateFrequency   string        `json:"update_frequency"`    // as the provider states it
+	License           string        `json:"license"`             // a License, or several with " OR " between them
+	LicenseURL        string        `json:"license_url"`
+	CommercialUse     CommercialUse `json:"commercial_use"`
+	Languages         []Language    `json:"languages"` // of a list for some languages only
+}
+
+// Status is the state of a group, a feed or an alternate, as the page shows it. Only StatusDiscontinued has a meaning. Rows says what an
+// alternate, or a feed of a discontinued group, takes from the other.
+type Status string
+
+// StatusDiscontinued is that of a dead feed: it stays in the catalog, but nobody can choose it.
+const StatusDiscontinued Status = "discontinued"
+
+// Gone says that it is discontinued.
+func (s Status) Gone() bool { return s == StatusDiscontinued }
+
+// The sections of the catalog, as its keys name them.
+const (
+	SectionIPv4  = "ipv4"
+	SectionIPv6  = "ipv6"
+	SectionDNSBL = "dnsbl"
+)
+
+// The kinds of categories and scripts: the lists of both IP versions share theirs.
+const (
+	KindIP    = "ip"
+	KindDNSBL = "dnsbl"
+)
 
 var (
 	name        = regexp.MustCompile(`^\w+$`)
@@ -96,15 +136,16 @@ var (
 	legacyID    = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 	placeholder = regexp.MustCompile(`\{(\w+)\}`)
 	fixedHost   = regexp.MustCompile(`^https://[^/{}@]+/`)
+	frequency   = regexp.MustCompile(`^(irregular|P([1-9]\d*[DWM]|T[1-9]\d*[HM]))$`) // a duration of ISO 8601
 	scriptName  = regexp.MustCompile(`^\w+\.star$`)
 	shippedName = regexp.MustCompile(`^(ip|dnsbl)_(pre|post)_pfB_`)
 	localeName  = regexp.MustCompile(`^[a-z]{2,3}(_[A-Za-z0-9]+)*$`)
 	adminName   = regexp.MustCompile(`^(ip|dnsbl|hook)_`)
 )
 
-// sections are the catalog's three kinds of groups, with the kind of the categories and of the scripts that their feeds may use.
+// sections are the catalog's three sections, with the kind of the categories and of the scripts that their feeds may use.
 func (c *Catalog) sections() []section {
-	return []section{{"ipv4", "ip", c.IPv4}, {"ipv6", "ip", c.IPv6}, {"dnsbl", "dnsbl", c.DNSBL}}
+	return []section{{SectionIPv4, KindIP, c.IPv4}, {SectionIPv6, KindIP, c.IPv6}, {SectionDNSBL, KindDNSBL, c.DNSBL}}
 }
 
 type section struct {
@@ -118,7 +159,7 @@ func (c *Catalog) each(f func(where, scripts string, feed Feed, offered bool)) {
 		for _, g := range slices.Sorted(maps.Keys(s.groups)) {
 			for _, feed := range s.groups[g].Feeds {
 				group := s.name + "/" + g
-				offered := feed.Status != "discontinued" // the Feeds page does not offer such a feed
+				offered := !feed.Status.Gone() // the Feeds page does not offer such a feed
 				f(group+"/"+feed.Header, s.kind+"_pre_pfB_", feed, offered)
 				for _, alt := range feed.Alternate {
 					f(group+"/"+alt.Header, s.kind+"_pre_pfB_", alt, offered)
@@ -140,7 +181,7 @@ func Faults(c *Catalog, categories *Categories, scripts map[string]string, texts
 	}
 	keys := c.keys()
 	known := map[string]string{} // the kind of each category
-	for kind, list := range map[string][]Category{"ip": categories.IP, "dnsbl": categories.DNSBL} {
+	for kind, list := range map[string][]Category{KindIP: categories.IP, KindDNSBL: categories.DNSBL} {
 		for _, category := range list {
 			if m := categoryID.FindStringSubmatch(category.ID); m == nil || m[1] != kind {
 				fault("%q is not an ID for a category of %s", category.ID, kind)
@@ -157,7 +198,8 @@ func Faults(c *Catalog, categories *Categories, scripts map[string]string, texts
 			keys[category.Label.Key], keys[category.Description.Key] = true, true
 		}
 	}
-	sources := map[string][]string{} // the categories of each kind and address
+	sources := map[string]Feed{}   // the categories and facts of each kind and address, sorted
+	choices := map[string]string{} // the section of each feed and alternate that a user can choose
 	for _, s := range c.sections() {
 		if len(s.groups) == 0 {
 			fault("%s: no group", s.name)
@@ -165,6 +207,11 @@ func Faults(c *Catalog, categories *Categories, scripts map[string]string, texts
 		for g, group := range s.groups {
 			if !name.MatchString(g) || len(group.Feeds) == 0 {
 				fault("%s/%s: not a group name, or a group without a feed", s.name, g)
+			}
+			for _, row := range group.Rows() {
+				if !row.Status.Gone() {
+					choices[row.ID] = s.name
+				}
 			}
 			for _, feed := range group.Feeds {
 				if len(feed.Categories) == 0 {
@@ -179,13 +226,23 @@ func Faults(c *Catalog, categories *Categories, scripts map[string]string, texts
 						fault("%s/%s/%s: names %q twice", s.name, g, feed.Header, category)
 					}
 				}
-				if other, ok := sources[s.kind+feed.URL]; ok && !slices.Equal(other, sorted) {
-					fault("%s: one source has the same categories everywhere", feed.URL)
+				facts := feed.Facts
+				facts.Languages = slices.Sorted(slices.Values(facts.Languages))
+				for _, one := range append([]Feed{feed}, feed.Alternate...) {
+					if first, ok := sources[s.kind+one.URL]; !ok {
+						sources[s.kind+one.URL] = Feed{Categories: sorted, Facts: facts}
+					} else if !slices.Equal(first.Categories, sorted) {
+						fault("%s: one source has the same categories everywhere", one.URL)
+					} else if !reflect.DeepEqual(first.Facts, facts) {
+						fault("%s: one source has the same facts everywhere", one.URL)
+					}
 				}
-				sources[s.kind+feed.URL] = sorted
 				for _, alt := range feed.Alternate {
 					if len(alt.Categories) > 0 {
 						fault("%s/%s/%s: an alternate names no category: it has those of its feed", s.name, g, alt.Header)
+					}
+					if !reflect.DeepEqual(alt.Facts, Facts{}) {
+						fault("%s/%s/%s: an alternate names no facts: it has those of its feed", s.name, g, alt.Header)
 					}
 					if len(alt.Alternate) > 0 {
 						fault("%s/%s/%s: an alternate has no alternates of its own", s.name, g, alt.Header)
@@ -220,8 +277,8 @@ func Faults(c *Catalog, categories *Categories, scripts map[string]string, texts
 		if !name.MatchString(feed.Header) {
 			fault("%s: %q is not a header", where, feed.Header)
 		}
-		kind, _, _ := strings.Cut(where, "/")
-		if key, file := strings.ToLower(where), kind+"/"+feed.Header; headers[key] {
+		section, _, _ := strings.Cut(where, "/")
+		if key, file := strings.ToLower(where), section+"/"+feed.Header; headers[key] {
 			fault("%s: the group has this header twice", where)
 		} else if first, ok := files[file]; ok {
 			fault("%q is the header of %s and %s", feed.Header, first, where)
@@ -244,12 +301,88 @@ func Faults(c *Catalog, categories *Categories, scripts map[string]string, texts
 				fault("%s: %s is not a script for this feed", where, feed.Script)
 			}
 		}
+		faults = append(faults, factFaults(where, feed, choices)...)
 		if offered {
 			faults = append(faults, useFaults(where, feed, c.Credentials)...)
 		}
 	})
 	slices.Sort(faults) // the maps above have no order
 	return faults
+}
+
+// factFaults checks what a feed or an alternate says of itself; choices are the sections of those that a user can choose.
+func factFaults(where string, feed Feed, choices map[string]string) (faults []string) {
+	fault := func(format string, args ...any) { faults = append(faults, where+": "+fmt.Sprintf(format, args...)) }
+	for _, link := range []string{feed.FirstPublishedURL, feed.LicenseURL} {
+		if link != "" && !(isLink(link) && strings.HasPrefix(link, "http")) {
+			fault("%q is not a web address", link)
+		}
+	}
+	if feed.Method != "" && !slices.Contains(methods, feed.Method) {
+		fault("%q is not a method", feed.Method)
+	}
+	switch {
+	case feed.FirstPublished == "" && feed.FirstPublishedURL != "":
+		fault("first_published_url needs a first_published")
+	case feed.FirstPublished != "" && !isDate(feed.FirstPublished):
+		fault("%q is not a date", feed.FirstPublished)
+	case feed.FirstPublished != "" && feed.FirstPublishedURL == "":
+		fault("first_published needs a first_published_url")
+	}
+	if feed.UpdateFrequency != "" && !frequency.MatchString(feed.UpdateFrequency) {
+		fault("%q is not an update frequency", feed.UpdateFrequency)
+	}
+	switch {
+	case feed.License == "" && feed.LicenseURL != "":
+		fault("license_url needs a license")
+	case feed.License != "" && !isLicense(feed.License):
+		fault("%q is not a license", feed.License)
+	case feed.License == string(LicenseCustom) && feed.LicenseURL == "":
+		fault("a custom license needs a license_url")
+	case feed.CommercialUse == CommercialUseYes && !slices.ContainsFunc(strings.Split(feed.License, " OR "), func(id string) bool { return !strings.Contains(id, "-NC-") }):
+		fault("%s allows no commercial use", feed.License)
+	}
+	if feed.CommercialUse != "" && !slices.Contains(commercialUses, feed.CommercialUse) {
+		fault("%q is not yes, no or unknown", feed.CommercialUse)
+	}
+	for i, code := range feed.Languages {
+		if !slices.Contains(languages, code) {
+			fault("%q is not a language", code)
+		} else if slices.Contains(feed.Languages[:i], code) {
+			fault("names %q twice", code)
+		}
+	}
+	section, _, _ := strings.Cut(where, "/")
+	for i, id := range feed.IncludedIn {
+		if id == feed.ID {
+			fault("included in itself")
+		} else if choices[id] != section {
+			fault("included in %q, which this section does not offer", id)
+		} else if slices.Contains(feed.IncludedIn[:i], id) {
+			fault("names %q twice", id)
+		}
+	}
+	return faults
+}
+
+// isDate accepts a date as exactly as it is known: a day, a month or a year, "< " and one of them, or "ca. " and a year.
+func isDate(text string) bool {
+	const month, year = "2006-01", "2006"
+	is := func(layout, text string) bool {
+		_, err := time.Parse(layout, text)
+		return err == nil
+	}
+	if around, ok := strings.CutPrefix(text, "ca. "); ok {
+		return is(year, around)
+	}
+	text = strings.TrimPrefix(text, "< ")
+	return is(time.DateOnly, text) || is(month, text) || is(year, text)
+}
+
+// isLicense accepts LicenseCustom, LicenseUnknown, and one or more SPDX IDs to choose from.
+func isLicense(text string) bool {
+	return License(text) == LicenseCustom || License(text) == LicenseUnknown ||
+		!slices.ContainsFunc(strings.Split(text, " OR "), func(id string) bool { return !slices.Contains(licenses, License(id)) })
 }
 
 // keys are those of the texts that the catalog names.
@@ -449,12 +582,12 @@ func Lost(before, after *Catalog) (lost []string) {
 		now[feed.ID], legacy[feed.ID] = where, feed.LegacyID
 	})
 	before.each(func(where, _ string, feed Feed, _ bool) {
-		kind, _, _ := strings.Cut(where, "/")
+		section, _, _ := strings.Cut(where, "/")
 		switch to, ok := now[feed.ID]; {
 		case feed.ID == "": // from before feeds had IDs
 		case !ok:
 			lost = append(lost, fmt.Sprintf("the ID %q of %s is gone", feed.ID, where))
-		case !strings.HasPrefix(to, kind+"/"):
+		case !strings.HasPrefix(to, section+"/"):
 			lost = append(lost, fmt.Sprintf("the ID %q of %s is now of %s", feed.ID, where, to))
 		case feed.LegacyID != "" && legacy[feed.ID] != feed.LegacyID:
 			lost = append(lost, fmt.Sprintf("the legacy ID %q of %s is gone", feed.LegacyID, where))
