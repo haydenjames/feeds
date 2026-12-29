@@ -27,6 +27,19 @@ This repository holds addresses, scripts and texts, never the content of a feed.
 5. Run `go test ./...`, and `go -C scripttest test ./...` for a script. The test of the web page needs Chrome, in the `PATH` or named by `$CHROME`, and is skipped without it.
 6. Open a pull request. Its check lists every feed that is newly offered, every feed whose address changed, and every host that newly receives a user's credentials. Look at each of them before you approve.
 
+### Experimental feeds
+
+A feed without a proven track record, such as one of a new project, can be in the catalog as experimental. Look at its content first.
+
+```json
+"status": "experimental",
+"info": [{"i18n": "feeds.shared.experimental"}]
+```
+
+The check asks for both. Each alternate of the feed needs them too, or is discontinued with a note of its own: pfBlockerNG's Feeds page shows only what an alternate says itself.
+
+A feed is experimental for 3 to 6 months. By the end of that time, decide whether to take both away, or to discontinue the feed. Its `id` stays, so lists that use it go on working when the label is gone. An experimental feed is never a recommended one, so the check refuses it in `ipv4/PRI1` and `dnsbl/ADs_Basic`: pfBlockerNG's setup wizard adds the feeds of these groups without a look at this status.
+
 ### Facts about a feed
 
 They tell a user what to expect of a feed before they choose it. Leave out a fact that you do not know, and never guess one. An alternate has the facts of its feed and names none, except for `included_in`. Two IP lists, or two DNSBL lists, with the same address have the same categories and facts, again except for `included_in`.
@@ -47,7 +60,7 @@ They tell a user what to expect of a feed before they choose it. Leave out a fac
 
 A list of a firewall can name a feed or a script of this repository, so the check refuses a change that removes one that is already on `main`. Existing lists follow an ID to its new address, so look at each changed address.
 
-- **Feed IDs:** every feed and alternate has an `id` that no other one has: a random UUID of version 4, such as `uuidgen -r` prints. It never changes, also when the feed gets another name, header, address or group of the same section (`ipv4`, `ipv6` or `dnsbl`). Never give it to another feed: the check cannot tell that from a feed that moves. A dead feed stays in the catalog with `"status": "discontinued"`. pfBlockerNG reads no status of an alternate, so a dead one stays with a warning note.
+- **Feed IDs:** every feed and alternate has an `id` that no other one has: a random UUID of version 4, such as `uuidgen -r` prints. It never changes, also when the feed gets another name, header, address or group of the same section (`ipv4`, `ipv6` or `dnsbl`). Never give it to another feed: the check cannot tell that from a feed that moves. A dead feed stays in the catalog with `"status": "discontinued"`. pfBlockerNG offers an alternate whatever its status, so a dead one also needs a warning note.
 - **Legacy IDs:** `legacy_id` is, for nearly every feed, the header in lower case that it had before the UUIDs. The lists of pfBlockerNG 3.x and of the 4.0 betas up to b10 hold no ID, so an upgrade looks a feed up by it. It never changes, also when the feed is renamed. A new feed has none, which the check cannot tell.
 - **Headers:** a feed's `header` names its file on the firewall, so no other feed or alternate of the same section (`ipv4`, `ipv6` or `dnsbl`) has it.
 - **Category IDs:** the `id` of a category never changes and is never given to another one. A category is never removed, also when no feed has it. Its name and the feeds that have it can change.

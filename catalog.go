@@ -105,15 +105,28 @@ type Facts struct {
 	Languages         []Language    `json:"languages"` // of a list for some languages only
 }
 
-// Status is the state of a group, a feed or an alternate, as the page shows it. Only StatusDiscontinued has a meaning. Rows says what an
-// alternate, or a feed of a discontinued group, takes from the other.
+// Status is the state of a group, a feed or an alternate; most have none. Rows says what an alternate, or a feed of a discontinued group,
+// takes from the other.
 type Status string
 
-// StatusDiscontinued is that of a dead feed: it stays in the catalog, but nobody can choose it.
-const StatusDiscontinued Status = "discontinued"
+const (
+	StatusDiscontinued Status = "discontinued" // a dead feed: it stays in the catalog, but nobody can choose it
+	StatusExperimental Status = "experimental" // a feed without a track record yet; a group is never experimental
+)
+
+// experimentalNote is the key of the note that tells a user what StatusExperimental means.
+const experimentalNote = "feeds.shared.experimental"
+
+func (n Note) experimental() bool { return n.Key == experimentalNote }
+
+// wizardGroups are the groups whose feeds pfBlockerNG's setup wizard adds, without a look at whether they are experimental.
+var wizardGroups = []string{SectionIPv4 + "/PRI1", SectionDNSBL + "/ADs_Basic"}
 
 // Gone says that it is discontinued.
 func (s Status) Gone() bool { return s == StatusDiscontinued }
+
+// Experimental says that it has no track record yet.
+func (s Status) Experimental() bool { return s == StatusExperimental }
 
 // The sections of the catalog, as its keys name them.
 const (
@@ -180,7 +193,8 @@ func Faults(c *Catalog, categories *Categories, scripts map[string]string, texts
 		}
 	}
 	keys := c.keys()
-	known := map[string]string{} // the kind of each category
+	keys[experimentalNote] = true // also while no feed is experimental
+	known := map[string]string{}  // the kind of each category
 	for kind, list := range map[string][]Category{KindIP: categories.IP, KindDNSBL: categories.DNSBL} {
 		for _, category := range list {
 			if m := categoryID.FindStringSubmatch(category.ID); m == nil || m[1] != kind {
@@ -208,12 +222,18 @@ func Faults(c *Catalog, categories *Categories, scripts map[string]string, texts
 			if !name.MatchString(g) || len(group.Feeds) == 0 {
 				fault("%s/%s: not a group name, or a group without a feed", s.name, g)
 			}
+			if group.Status != "" && !group.Status.Gone() || slices.ContainsFunc(group.Info, Note.experimental) {
+				fault("%s/%s: a group is discontinued or has no status, and is never experimental", s.name, g)
+			}
 			for _, row := range group.Rows() {
 				if !row.Status.Gone() {
 					choices[row.ID] = s.name
 				}
 			}
 			for _, feed := range group.Feeds {
+				if feed.Status.Experimental() && slices.Contains(wizardGroups, s.name+"/"+g) {
+					fault("%s/%s/%s: the setup wizard adds feeds of this group, so none is experimental", s.name, g, feed.Header)
+				}
 				if len(feed.Categories) == 0 {
 					fault("%s/%s/%s: no category", s.name, g, feed.Header)
 				}
@@ -229,6 +249,17 @@ func Faults(c *Catalog, categories *Categories, scripts map[string]string, texts
 				facts := feed.Facts
 				facts.Languages = slices.Sorted(slices.Values(facts.Languages))
 				for _, one := range append([]Feed{feed}, feed.Alternate...) {
+					// pfBlockerNG's Feeds page shows only what an alternate says itself, not what Rows adds.
+					switch where := s.name + "/" + g + "/" + one.Header; {
+					case one.Status != "" && !one.Status.Gone() && !one.Status.Experimental():
+						fault("%s: %q is not a status", where, one.Status)
+					case feed.Status.Experimental() && (one.Status == "" || one.Status.Gone() && len(one.Info) == 0):
+						fault("%s: an alternate of an experimental feed is experimental, or discontinued with a note of its own", where)
+					case one.Status.Experimental() != slices.ContainsFunc(one.Info, Note.experimental):
+						fault("%s: an experimental feed, and no other, has the note {\"i18n\": %q}", where, experimentalNote)
+					case slices.Contains(one.Info, Note{experimentalNote, true}): // the page would put a word before the sentence
+						fault("%s: the note %s is not a warning", where, experimentalNote)
+					}
 					if first, ok := sources[s.kind+one.URL]; !ok {
 						sources[s.kind+one.URL] = Feed{Categories: sorted, Facts: facts}
 					} else if !slices.Equal(first.Categories, sorted) {

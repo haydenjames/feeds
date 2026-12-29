@@ -88,7 +88,7 @@ func testCategories() *Categories {
 func testTexts() map[string]map[string]string {
 	return map[string]map[string]string{
 		"en": {"credentials.acme.label": "Acme", "credentials.acme.username.label": "User name", "credentials.acme.token.label": "Token",
-			"d": "D", "g4": "G4", "about": "About", "large": "Large", "alt": "Alternate", "g6": "G6",
+			"d": "D", "g4": "G4", "about": "About", "large": "Large", "feeds.shared.experimental": "Experimental", "alt": "Alternate", "g6": "G6",
 			"categories.ip.attackers.label": "Attackers", "categories.ip.attackers.description": "They attack",
 			"categories.ip.spam-mail.label": "Spam", "categories.ip.spam-mail.description": "They send spam",
 			"categories.dnsbl.ads.label": "Ads", "categories.dnsbl.ads.description": "They show ads"},
@@ -774,12 +774,86 @@ func TestNothingIsSignedWithoutTheKeyThatCoreKnows(t *testing.T) {
 	}
 }
 
+// Each GUI shows what the feed and the alternate say themselves, and the setup wizard adds feeds without a look at their status.
+func TestAnExperimentalFeedSaysSoEverywhere(t *testing.T) {
+	group := func(c map[string]any, section, g string) map[string]any {
+		return c[section].(map[string]any)[g].(map[string]any)
+	}
+	keyed := func(c map[string]any) map[string]any { return feed(c, "ipv4", "G4", 0) }
+	open := func(c map[string]any) map[string]any { return feed(c, "ipv4", "G4", 1) }
+	alt := func(c map[string]any) map[string]any { return keyed(c)["alternate"].([]any)[0].(map[string]any) }
+	note := func(to map[string]any) {
+		info, _ := to["info"].([]any)
+		to["info"] = append(info, map[string]any{"i18n": "feeds.shared.experimental"})
+	}
+	experimental := func(feed map[string]any) {
+		feed["status"] = "experimental"
+		note(feed)
+	}
+	warning := []any{map[string]any{"i18n": "feeds.shared.experimental", "warning": true}}
+	for name, c := range map[string]struct {
+		change func(c map[string]any)
+		want   string // none when it may be released
+	}{
+		"a feed":                                {func(c map[string]any) { experimental(open(c)) }, ""},
+		"a feed and its alternate":              {func(c map[string]any) { experimental(keyed(c)); experimental(alt(c)) }, ""},
+		"a feed with a discontinued alternate":  {func(c map[string]any) { experimental(keyed(c)); alt(c)["status"] = "discontinued" }, ""},
+		"a feed with an alternate without them": {func(c map[string]any) { experimental(keyed(c)) }, "ipv4/G4/Alt: an alternate of an experimental feed is experimental, or discontinued with a note of its own"},
+		"an alternate without the note": {func(c map[string]any) { experimental(keyed(c)); alt(c)["status"] = "experimental" },
+			`ipv4/G4/Alt: an experimental feed, and no other, has the note {"i18n": "feeds.shared.experimental"}`},
+		"a feed without the note": {func(c map[string]any) { open(c)["status"] = "experimental" },
+			`ipv4/G4/Open: an experimental feed, and no other, has the note {"i18n": "feeds.shared.experimental"}`},
+		"a feed whose note is a warning": {func(c map[string]any) { // which the page puts before the sentence
+			open(c)["status"], open(c)["info"] = "experimental", warning
+		}, "ipv4/G4/Open: the note feeds.shared.experimental is not a warning"},
+		"the note as a warning without the status": {func(c map[string]any) { open(c)["info"] = warning },
+			`ipv4/G4/Open: an experimental feed, and no other, has the note {"i18n": "feeds.shared.experimental"}`},
+		"the note of a group as a warning": {func(c map[string]any) {
+			g := group(c, "ipv4", "G4")
+			g["info"] = append(g["info"].([]any), warning...)
+		}, "ipv4/G4: a group is discontinued or has no status, and is never experimental"},
+		"a feed with a discontinued alternate without a note": {func(c map[string]any) { // the page would show the sentence there
+			experimental(keyed(c))
+			alt(c)["status"], alt(c)["info"] = "discontinued", nil
+			open(c)["info"] = []any{map[string]any{"i18n": "alt"}} // still used
+		}, "ipv4/G4/Alt: an alternate of an experimental feed is experimental, or discontinued with a note of its own"},
+		"an alternate of a feed that the wizard adds": {func(c map[string]any) { // it adds no alternate
+			experimental(alt(c))
+			c["ipv4"] = map[string]any{"PRI1": group(c, "ipv4", "G4")}
+		}, ""},
+		"the note without the status": {func(c map[string]any) { note(open(c)) },
+			`ipv4/G4/Open: an experimental feed, and no other, has the note {"i18n": "feeds.shared.experimental"}`},
+		"a group":             {func(c map[string]any) { group(c, "ipv4", "G4")["status"] = "experimental" }, "ipv4/G4: a group is discontinued or has no status, and is never experimental"},
+		"the note of a group": {func(c map[string]any) { note(group(c, "ipv4", "G4")) }, "ipv4/G4: a group is discontinued or has no status, and is never experimental"},
+		"an unknown status":   {func(c map[string]any) { open(c)["status"] = "Experimental" }, `ipv4/G4/Open: "Experimental" is not a status`},
+		"one of an alternate": {func(c map[string]any) { alt(c)["status"] = "gone" }, `ipv4/G4/Alt: "gone" is not a status`},
+		"one in a discontinued group": {func(c map[string]any) {
+			group(c, "ipv6", "G6")["status"], feed(c, "ipv6", "G6", 0)["status"] = "discontinued", "gone"
+		}, `ipv6/G6/Page: "gone" is not a status`},
+		"a feed that the wizard adds": {func(c map[string]any) {
+			experimental(open(c))
+			c["ipv4"] = map[string]any{"PRI1": group(c, "ipv4", "G4")}
+		}, "ipv4/PRI1/Open: the setup wizard adds feeds of this group, so none is experimental"},
+		"a DNSBL feed that the wizard adds": {func(c map[string]any) {
+			experimental(feed(c, "dnsbl", "D", 0))
+			c["dnsbl"] = map[string]any{"ADs_Basic": group(c, "dnsbl", "D")}
+			feed(c, "dnsbl", "ADs_Basic", 0)["url"] = "https://old.example/"
+		}, "dnsbl/ADs_Basic/Old: the setup wizard adds feeds of this group, so none is experimental"},
+	} {
+		tree := tree(t)
+		c.change(tree)
+		if got := strings.Join(Faults(parsed(t, tree), testCategories(), testScripts, testTexts()), "\n"); got != c.want {
+			t.Errorf("%s: want %q, got %q", name, c.want, got)
+		}
+	}
+}
+
 func TestLoadRefusesAFaultAndAFileFromOutsideTheCheckout(t *testing.T) {
 	good := withIDs(`{"ipv4": {"G": {"description": {"i18n": "g"}, "feeds": [{"id": "a4", "categories": ["cat.ip.a"], "header": "A", "url": "https://a.example/"}]}},
 	  "ipv6": {"G": {"description": {"i18n": "g"}, "feeds": [{"id": "a6", "categories": ["cat.ip.a"], "header": "A", "url": "https://a.example/"}]}},
 	  "dnsbl": {"G": {"description": {"i18n": "g"}, "feeds": [{"id": "a", "categories": ["cat.dnsbl.a"], "header": "A", "url": "https://a.example/"}]}}}`)
 	categories := `{"ip": [{"id": "cat.ip.a", "label": {"i18n": "categories.ip.a.label"}, "description": {"i18n": "categories.ip.a.description"}}], "dnsbl": [{"id": "cat.dnsbl.a", "label": {"i18n": "categories.dnsbl.a.label"}, "description": {"i18n": "categories.dnsbl.a.description"}}]}`
-	texts := `{"g": "G", "categories.ip.a.label": "A", "categories.ip.a.description": "A", "categories.dnsbl.a.label": "A", "categories.dnsbl.a.description": "A"}`
+	texts := `{"g": "G", "feeds.shared.experimental": "E", "categories.ip.a.label": "A", "categories.ip.a.description": "A", "categories.dnsbl.a.label": "A", "categories.dnsbl.a.description": "A"}`
 	outside := filepath.Join(t.TempDir(), "outside")
 	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
