@@ -4,34 +4,54 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
+// id is a feed ID that a test can write as a name.
+func id(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	sum[6], sum[8] = sum[6]&0x0f|0x40, sum[8]&0x3f|0x80 // the version and the variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
+var namedID = regexp.MustCompile(`("id": |the feed |the ID )"(\w+)"`)
+
+// withIDs is text with the ID of each feed that it names.
+func withIDs(text string) string {
+	return namedID.ReplaceAllStringFunc(text, func(m string) string {
+		parts := namedID.FindStringSubmatch(m)
+		return parts[1] + `"` + id(parts[2]) + `"`
+	})
+}
+
 // tree is a small valid catalog, as a tree that a test can break.
 func tree(t *testing.T) map[string]any {
 	t.Helper()
 	var c map[string]any
-	if err := json.Unmarshal([]byte(`{
+	if err := json.Unmarshal([]byte(withIDs(`{
 	  "credentials": {"acme": {"label": {"i18n": "credentials.acme.label"}, "register": "https://acme.example/", "fields": {
 	    "username": {"label": {"i18n": "credentials.acme.username.label"}, "secret": false},
 	    "token": {"label": {"i18n": "credentials.acme.token.label"}, "secret": true}}}},
 	  "ipv4": {"G4": {"description": {"i18n": "g4"}, "info": [{"i18n": "about"}, {"i18n": "large", "warning": true}],
-	    "feeds": [{"id": "keyed", "header": "Keyed", "url": "https://acme.example/list?k={token}", "credential": "acme",
-	    "alternate": [{"id": "alt", "header": "Alt", "url": "https://alt.example/list", "info": [{"i18n": "alt"}]}]}, {"id": "open", "header": "Open", "url": "http://open.example/a.txt"}]}},
-	  "ipv6": {"G6": {"description": {"i18n": "g6"}, "feeds": [{"id": "page", "header": "Page", "url": "https://page.example/", "script": "ip_pre_pfB_Page.star"}]}},
-	  "dnsbl": {"D": {"description": {"i18n": "d"}, "feeds": [{"id": "old", "header": "Old", "url": "https://old.example/?k=_API_KEY_", "status": "discontinued"}]}}}`), &c); err != nil {
+	    "feeds": [{"id": "keyed", "categories": ["cat.ip.attackers"], "header": "Keyed", "url": "https://acme.example/list?k={token}", "credential": "acme",
+	    "alternate": [{"id": "alt", "header": "Alt", "url": "https://alt.example/list", "info": [{"i18n": "alt"}]}]}, {"id": "open", "categories": ["cat.ip.attackers"], "legacy_id": "open_text", "header": "Open", "url": "http://open.example/a.txt"}]}},
+	  "ipv6": {"G6": {"description": {"i18n": "g6"}, "feeds": [{"id": "page", "categories": ["cat.ip.attackers"], "header": "Page", "url": "https://page.example/", "script": "ip_pre_pfB_Page.star"}]}},
+	  "dnsbl": {"D": {"description": {"i18n": "d"}, "feeds": [{"id": "old", "categories": ["cat.dnsbl.ads"], "header": "Old", "url": "https://old.example/?k=_API_KEY_", "status": "discontinued"}]}}}`)), &c); err != nil {
 		t.Fatal(err)
 	}
 	return c
@@ -56,10 +76,22 @@ func feed(c map[string]any, section, group string, i int) map[string]any {
 
 var testScripts = map[string]string{"ip_pre_pfB_Page.star": "", "ip_pre_pfB_Other.star": "", "dnsbl_pre_pfB_D.star": "", "library.star": ""}
 
+// testCategories are those of the tree.
+func testCategories() *Categories {
+	category := func(id string) Category {
+		key := strings.Replace(id, "cat.", "categories.", 1)
+		return Category{ID: id, Label: Text{key + ".label"}, Description: Text{key + ".description"}}
+	}
+	return &Categories{IP: []Category{category("cat.ip.attackers"), category("cat.ip.spam-mail")}, DNSBL: []Category{category("cat.dnsbl.ads")}}
+}
+
 func testTexts() map[string]map[string]string {
 	return map[string]map[string]string{
 		"en": {"credentials.acme.label": "Acme", "credentials.acme.username.label": "User name", "credentials.acme.token.label": "Token",
-			"d": "D", "g4": "G4", "about": "About", "large": "Large", "alt": "Alternate", "g6": "G6"},
+			"d": "D", "g4": "G4", "about": "About", "large": "Large", "feeds.shared.experimental": "Experimental", "alt": "Alternate", "g6": "G6",
+			"categories.ip.attackers.label": "Attackers", "categories.ip.attackers.description": "They attack",
+			"categories.ip.spam-mail.label": "Spam", "categories.ip.spam-mail.description": "They send spam",
+			"categories.dnsbl.ads.label": "Ads", "categories.dnsbl.ads.description": "They show ads"},
 		"pt_BR": {"credentials.acme.username.label": "Nome de usuário"}, "zh_Hans_CN": {}, "es_419": {},
 	}
 }
@@ -82,13 +114,20 @@ func TestTheRepositoryCanBeReleased(t *testing.T) {
 }
 
 func TestFaultsAreReported(t *testing.T) {
-	if faults := Faults(parsed(t, tree(t)), testScripts, testTexts()); len(faults) > 0 {
+	if faults := Faults(parsed(t, tree(t)), testCategories(), testScripts, testTexts()); len(faults) > 0 {
 		t.Fatalf("the valid catalog has faults: %q", faults)
 	}
 	mixed := tree(t) // each feed has a script of its own
 	feed(mixed, "ipv4", "G4", 1)["script"] = "ip_pre_pfB_Page.star"
-	if faults := Faults(parsed(t, mixed), testScripts, testTexts()); len(faults) > 0 {
+	if faults := Faults(parsed(t, mixed), testCategories(), testScripts, testTexts()); len(faults) > 0 {
 		t.Fatalf("one feed of a group with a script has faults: %q", faults)
+	}
+	several := tree(t) // a list can block several kinds, and two feeds of one source name them in any order
+	one, two := feed(several, "ipv4", "G4", 1), feed(several, "ipv6", "G6", 0)
+	one["url"] = two["url"]
+	one["categories"], two["categories"] = []any{"cat.ip.attackers", "cat.ip.spam-mail"}, []any{"cat.ip.spam-mail", "cat.ip.attackers"}
+	if faults := Faults(parsed(t, several), testCategories(), testScripts, testTexts()); len(faults) > 0 {
+		t.Fatalf("a feed with two categories has faults: %q", faults)
 	}
 	set := func(c map[string]any) map[string]any {
 		return c["credentials"].(map[string]any)["acme"].(map[string]any)
@@ -100,41 +139,64 @@ func TestFaultsAreReported(t *testing.T) {
 	open := func(c map[string]any) map[string]any { return feed(c, "ipv4", "G4", 1) }
 	page := func(c map[string]any) map[string]any { return feed(c, "ipv6", "G6", 0) }
 	for want, change := range map[string]func(c map[string]any){
+		"Open: no category": func(c map[string]any) { delete(open(c), "categories") },
+		`Open: "cat.ip.gone" is not a category of ip`: func(c map[string]any) {
+			open(c)["categories"] = []any{"cat.ip.attackers", "cat.ip.gone", "cat.ip.spam-mail"}
+		},
+		`Page: "cat.dnsbl.ads" is not a category of ip`:      func(c map[string]any) { page(c)["categories"] = []any{"cat.dnsbl.ads"} },
+		`Old: "cat.ip.attackers" is not a category of dnsbl`: func(c map[string]any) { feed(c, "dnsbl", "D", 0)["categories"] = []any{"cat.ip.attackers"} },
+		`Open: names "cat.ip.attackers" twice`: func(c map[string]any) {
+			open(c)["categories"] = []any{"cat.ip.attackers", "cat.ip.attackers"}
+		},
+		"Alt: an alternate names no category: it has those of its feed": func(c map[string]any) {
+			keyed(c)["alternate"].([]any)[0].(map[string]any)["categories"] = []any{"cat.ip.attackers"}
+		},
+		"https://page.example/: one source has the same categories everywhere": func(c map[string]any) {
+			open(c)["url"], page(c)["categories"] = "https://page.example/", []any{"cat.ip.spam-mail"}
+		},
 		"dnsbl: no group":  func(c map[string]any) { delete(c, "dnsbl") },
 		"not a group name": func(c map[string]any) { c["ipv4"].(map[string]any)["a b"] = c["ipv4"].(map[string]any)["G4"] },
 		"no alternates of its own": func(c map[string]any) {
 			keyed(c)["alternate"].([]any)[0].(map[string]any)["alternate"] = []any{open(c)}
 		},
-		"without a feed":                func(c map[string]any) { c["ipv4"].(map[string]any)["E"] = map[string]any{"feeds": []any{}} },
-		`"a/b" is not a header`:         func(c map[string]any) { open(c)["header"] = "a/b" },
-		"has this header twice":         func(c map[string]any) { open(c)["header"] = "ALT" },
-		`"ftp://x/" is not a web`:       func(c map[string]any) { open(c)["url"] = "ftp://x/" },
-		`"https:///x" is not a web`:     func(c map[string]any) { open(c)["url"] = "https:///x" },
-		`"javascript:x" is not a link`:  func(c map[string]any) { open(c)["website"] = "javascript:x" },
-		"Gone.star is not a script":     func(c map[string]any) { page(c)["script"] = "ip_pre_pfB_Gone.star" },
-		"D.star is not a script for":    func(c map[string]any) { page(c)["script"] = "dnsbl_pre_pfB_D.star" },
-		"library.star is not a script":  func(c map[string]any) { page(c)["script"] = "library.star" },
-		`Open: "" is not a feed ID`:     func(c map[string]any) { delete(open(c), "id") },
-		`Open: "Open" is not a feed ID`: func(c map[string]any) { open(c)["id"] = "Open" },
+		"without a feed":        func(c map[string]any) { c["ipv4"].(map[string]any)["E"] = map[string]any{"feeds": []any{}} },
+		`"a/b" is not a header`: func(c map[string]any) { open(c)["header"] = "a/b" },
+		"has this header twice": func(c map[string]any) { open(c)["header"] = "ALT" },
+		`"Open" is the header of ipv4/G4/Open and ipv4/H4/Open`: func(c map[string]any) {
+			c["ipv4"].(map[string]any)["H4"] = map[string]any{"description": map[string]any{"i18n": "g4"}, "feeds": []any{map[string]any{"id": id("other"), "categories": []any{"cat.ip.attackers"}, "header": "Open", "url": "http://open.example/b.txt"}}}
+		},
+		`"ftp://x/" is not a web`:                                       func(c map[string]any) { open(c)["url"] = "ftp://x/" },
+		`"https:///x" is not a web`:                                     func(c map[string]any) { open(c)["url"] = "https:///x" },
+		`"javascript:x" is not a link`:                                  func(c map[string]any) { open(c)["website"] = "javascript:x" },
+		"Gone.star is not a script":                                     func(c map[string]any) { page(c)["script"] = "ip_pre_pfB_Gone.star" },
+		"D.star is not a script for":                                    func(c map[string]any) { page(c)["script"] = "dnsbl_pre_pfB_D.star" },
+		"library.star is not a script":                                  func(c map[string]any) { page(c)["script"] = "library.star" },
+		`Open: "" is not a feed ID`:                                     func(c map[string]any) { delete(open(c), "id") },
+		`Open: "open" is not a feed ID`:                                 func(c map[string]any) { open(c)["id"] = "open" },
+		`Open: "6BA7B810-9DAD-41D1-80B4-00C04FD430C8" is not a feed ID`: func(c map[string]any) { open(c)["id"] = "6BA7B810-9DAD-41D1-80B4-00C04FD430C8" },
+		`Open: "6ba7b810-9dad-11d1-80b4-00c04fd430c8" is not a feed ID`: func(c map[string]any) { open(c)["id"] = "6ba7b810-9dad-11d1-80b4-00c04fd430c8" },
 		`Alt: "" is not a feed ID`: func(c map[string]any) {
 			delete(keyed(c)["alternate"].([]any)[0].(map[string]any), "id")
 		},
-		`a" is not a feed ID`:                               func(c map[string]any) { open(c)["id"] = strings.Repeat("a", 65) },
-		`"page" is the ID of ipv4/G4/Open and ipv6/G6/Page`: func(c map[string]any) { open(c)["id"] = "page" },
-		`"alt" is the ID of ipv4/G4/Alt and ipv4/G4/Open`:   func(c map[string]any) { open(c)["id"] = "alt" },
-		`no English text for ""`:                            func(c map[string]any) { delete(c["ipv4"].(map[string]any)["G4"].(map[string]any), "description") },
-		`no English text for "new"`:                         func(c map[string]any) { open(c)["info"] = []any{map[string]any{"i18n": "new"}} },
-		"not a set ID":                                      func(c map[string]any) { c["credentials"].(map[string]any)["a.b"] = set(c) },
-		`"credentials.acme.label"}`:                         func(c map[string]any) { set(c)["label"] = map[string]any{"i18n": "Acme"} },
-		`"credentials.acme.token.label"`:                    func(c map[string]any) { token(c)["label"] = map[string]any{"i18n": "other"} },
-		"registration page":                                 func(c map[string]any) { set(c)["register"] = "http://acme.example/" },
-		"acme: no field":                                    func(c map[string]any) { set(c)["fields"] = map[string]any{} },
-		`"a-b" is not a field ID`:                           func(c map[string]any) { token(c)["was"] = []any{"a-b"} },
-		"username is used twice":                            func(c map[string]any) { token(c)["was"] = []any{"username"} },
-		"whether it is secret":                              func(c map[string]any) { delete(token(c), "secret") },
-		"would show its value":                              func(c map[string]any) { token(c)["secret"] = false },
-		"by _API_KEY_":                                      func(c map[string]any) { open(c)["url"] = "https://open.example/_API_KEY_" },
-		"without a credential set":                          func(c map[string]any) { delete(keyed(c), "credential") },
+		`"` + id("page") + `" is the ID of ipv4/G4/Open and ipv6/G6/Page`: func(c map[string]any) { open(c)["id"] = id("page") },
+		`"` + id("alt") + `" is the ID of ipv4/G4/Alt and ipv4/G4/Open`:   func(c map[string]any) { open(c)["id"] = id("alt") },
+		`Open: "6ba7b810-9dad-41d1-c0b4-00c04fd430c8" is not a feed ID`:   func(c map[string]any) { open(c)["id"] = "6ba7b810-9dad-41d1-c0b4-00c04fd430c8" },
+		`Open: "Open" is not a legacy ID`:                                 func(c map[string]any) { open(c)["legacy_id"] = "Open" },
+		`Open: "` + strings.Repeat("a", 65) + `" is not a legacy ID`:      func(c map[string]any) { open(c)["legacy_id"] = strings.Repeat("a", 65) },
+		`"open_text" is the legacy ID of ipv4/G4/Open and ipv6/G6/Page`:   func(c map[string]any) { page(c)["legacy_id"] = "open_text" },
+		`no English text for ""`:                                          func(c map[string]any) { delete(c["ipv4"].(map[string]any)["G4"].(map[string]any), "description") },
+		`no English text for "new"`:                                       func(c map[string]any) { open(c)["info"] = []any{map[string]any{"i18n": "new"}} },
+		"not a set ID":                                                    func(c map[string]any) { c["credentials"].(map[string]any)["a.b"] = set(c) },
+		`"credentials.acme.label"}`:                                       func(c map[string]any) { set(c)["label"] = map[string]any{"i18n": "Acme"} },
+		`"credentials.acme.token.label"`:                                  func(c map[string]any) { token(c)["label"] = map[string]any{"i18n": "other"} },
+		"registration page":                                               func(c map[string]any) { set(c)["register"] = "http://acme.example/" },
+		"acme: no field":                                                  func(c map[string]any) { set(c)["fields"] = map[string]any{} },
+		`"a-b" is not a field ID`:                                         func(c map[string]any) { token(c)["was"] = []any{"a-b"} },
+		"username is used twice":                                          func(c map[string]any) { token(c)["was"] = []any{"username"} },
+		"whether it is secret":                                            func(c map[string]any) { delete(token(c), "secret") },
+		"would show its value":                                            func(c map[string]any) { token(c)["secret"] = false },
+		"by _API_KEY_":                                                    func(c map[string]any) { open(c)["url"] = "https://open.example/_API_KEY_" },
+		"without a credential set":                                        func(c map[string]any) { delete(keyed(c), "credential") },
 		"Alt: the credential set gone": func(c map[string]any) { // Core reads no status of an alternate
 			alt := keyed(c)["alternate"].([]any)[0].(map[string]any)
 			alt["status"], alt["credential"] = "discontinued", "gone"
@@ -153,13 +215,13 @@ func TestFaultsAreReported(t *testing.T) {
 	} {
 		c := tree(t)
 		change(c)
-		if faults := Faults(parsed(t, c), testScripts, testTexts()); !strings.Contains(strings.Join(faults, "\n"), want) {
+		if faults := Faults(parsed(t, c), testCategories(), testScripts, testTexts()); !strings.Contains(strings.Join(faults, "\n"), want) {
 			t.Errorf("want a fault with %q, got %q", want, faults)
 		}
 	}
 	// Anything but the pfB_ names is an administrator's to use, so no other name of theirs may ship.
 	for _, name := range []string{"ip_pre_mine.sh", "a b.star", ".hidden", "ip_pre_mine.star", "dnsbl_post_x.star", "hook_pre_a.star"} {
-		if faults := Faults(parsed(t, tree(t)), map[string]string{"ip_pre_pfB_Page.star": "", name: ""}, testTexts()); len(faults) != 1 {
+		if faults := Faults(parsed(t, tree(t)), testCategories(), map[string]string{"ip_pre_pfB_Page.star": "", name: ""}, testTexts()); len(faults) != 1 {
 			t.Errorf("the script name %q: faults %q", name, faults)
 		}
 	}
@@ -177,9 +239,181 @@ func TestFaultsAreReported(t *testing.T) {
 	} {
 		texts := testTexts()
 		change(texts)
-		if faults := Faults(parsed(t, tree(t)), testScripts, texts); len(faults) != 1 || !strings.Contains(faults[0], want) {
+		if faults := Faults(parsed(t, tree(t)), testCategories(), testScripts, texts); len(faults) != 1 || !strings.Contains(faults[0], want) {
 			t.Errorf("want one fault with %q, got %q", want, faults)
 		}
+	}
+}
+
+// The facts of a feed are optional: one that is not there is not known.
+func TestTheFactsOfAFeedHaveAFixedForm(t *testing.T) {
+	const at = "https://open.example/about"
+	faults := func(facts map[string]any) []string {
+		c := tree(t)
+		maps.Copy(feed(c, "ipv4", "G4", 1), facts)
+		return Faults(parsed(t, c), testCategories(), testScripts, testTexts())
+	}
+	published := func(date string) map[string]any {
+		return map[string]any{"first_published": date, "first_published_url": at}
+	}
+	for _, facts := range []map[string]any{
+		published("2010-05-14"), published("2010-05"), published("2010"), published("ca. 2010"),
+		published("< 2010"), published("< 2010-05"), published("< 2010-05-14"),
+		{"method": "honeypot"}, {"method": "curated"}, {"method": "automatic"}, {"method": "compiled"},
+		{"update_frequency": "PT5M"}, {"update_frequency": "PT12H"}, {"update_frequency": "P1D"}, {"update_frequency": "P2W"},
+		{"update_frequency": "P1M"}, {"update_frequency": "irregular"},
+		{"license": "MIT"}, {"license": "GPL-3.0-or-later OR CC-BY-SA-3.0+"}, {"license": "CC-BY-NC-4.0", "commercial_use": "no"}, {"license": "CC-BY-NC-4.0 OR MIT", "commercial_use": "yes"}, {"license": "unknown"},
+		{"license": "custom", "license_url": at}, {"license": "MIT", "license_url": at},
+		{"commercial_use": "yes"}, {"commercial_use": "no"}, {"commercial_use": "unknown"},
+		{"languages": []any{"nb", "da", "is"}},
+		{"included_in": []any{id("keyed"), id("alt")}},
+	} {
+		if got := faults(facts); len(got) > 0 {
+			t.Errorf("%v: faults %q", facts, got)
+		}
+	}
+	for _, c := range []struct {
+		want  string
+		facts map[string]any
+	}{
+		{`"2010-13" is not a date`, published("2010-13")},
+		{`"2010-02-30" is not a date`, published("2010-02-30")},
+		{`"ca. 2010-05" is not a date`, published("ca. 2010-05")},
+		{`"<2010" is not a date`, published("<2010")},
+		{`"2010 " is not a date`, published("2010 ")},
+		{"first_published needs a first_published_url", map[string]any{"first_published": "2010"}},
+		{"first_published_url needs a first_published", map[string]any{"first_published_url": at}},
+		{`"javascript:x" is not a web address`, map[string]any{"first_published": "2010", "first_published_url": "javascript:x"}},
+		{`"mailto:a@b.example" is not a web address`, map[string]any{"first_published": "2010", "first_published_url": "mailto:a@b.example"}},
+		{`"magic" is not a method`, map[string]any{"method": "magic"}},
+		{`"1 day" is not an update frequency`, map[string]any{"update_frequency": "1 day"}},
+		{`"P0D" is not an update frequency`, map[string]any{"update_frequency": "P0D"}},
+		{`"P1H" is not an update frequency`, map[string]any{"update_frequency": "P1H"}},
+		{`"PT0H" is not an update frequency`, map[string]any{"update_frequency": "PT0H"}},
+		{`"P1Y" is not an update frequency`, map[string]any{"update_frequency": "P1Y"}},
+		{`"PT30S" is not an update frequency`, map[string]any{"update_frequency": "PT30S"}},
+		{`"aP1D" is not an update frequency`, map[string]any{"update_frequency": "aP1D"}},
+		{`"P1D or so" is not an update frequency`, map[string]any{"update_frequency": "P1D or so"}},
+		{`"GPL-3.0" is not a license`, map[string]any{"license": "GPL-3.0"}},
+		{`"MIT OR Mine" is not a license`, map[string]any{"license": "MIT OR Mine"}},
+		{`"custom OR MIT" is not a license`, map[string]any{"license": "custom OR MIT", "license_url": at}},
+		{"a custom license needs a license_url", map[string]any{"license": "custom"}},
+		{"license_url needs a license", map[string]any{"license_url": at}},
+		{`"mailto:a@b.example" is not a web address`, map[string]any{"license": "custom", "license_url": "mailto:a@b.example"}},
+		{`"MAILTO:a@b.example" is not a web address`, map[string]any{"license": "custom", "license_url": "MAILTO:a@b.example"}},
+		{"CC-BY-NC-4.0 OR CC-BY-NC-SA-4.0 allows no commercial use", map[string]any{"license": "CC-BY-NC-4.0 OR CC-BY-NC-SA-4.0", "commercial_use": "yes"}},
+		{"CC-BY-NC-4.0 allows no commercial use", map[string]any{"license": "CC-BY-NC-4.0", "commercial_use": "yes"}},
+		{`"MIT+" is not a license`, map[string]any{"license": "MIT+"}},
+		{`"maybe" is not yes, no or unknown`, map[string]any{"commercial_use": "maybe"}},
+		{`"dk" is not a language`, map[string]any{"languages": []any{"nb", "dk", "da"}}},
+		{`names "da" twice`, map[string]any{"languages": []any{"da", "nb", "da"}}},
+		{`included in "` + id("gone") + `", which this section does not offer`, map[string]any{"included_in": []any{id("keyed"), id("gone")}}},
+		{`included in "` + id("page") + `", which this section does not offer`, map[string]any{"included_in": []any{id("page")}}},
+		{"included in itself", map[string]any{"included_in": []any{id("open")}}},
+		{`names "` + id("alt") + `" twice`, map[string]any{"included_in": []any{id("alt"), id("alt")}}},
+	} {
+		if got := faults(c.facts); len(got) != 1 || !strings.Contains(got[0], "ipv4/G4/Open: ") || !strings.Contains(got[0], c.want) {
+			t.Errorf("%v: want one fault with %q, got %q", c.facts, c.want, got)
+		}
+	}
+	all := func(c map[string]any) []string {
+		return Faults(parsed(t, c), testCategories(), testScripts, testTexts())
+	}
+	alternate := func(c map[string]any) map[string]any {
+		return feed(c, "ipv4", "G4", 0)["alternate"].([]any)[0].(map[string]any)
+	}
+	// A list that is no longer offered contains nothing that a user can choose.
+	for name, end := range map[string]func(c map[string]any){
+		"feed":      func(c map[string]any) { feed(c, "ipv4", "G4", 0)["status"] = "discontinued" },
+		"alternate": func(c map[string]any) { alternate(c)["status"] = "discontinued" },
+		"group": func(c map[string]any) {
+			groups := c["ipv4"].(map[string]any)
+			groups["H4"] = map[string]any{"description": map[string]any{"i18n": "g4"}, "status": "discontinued", "feeds": []any{feed(c, "ipv4", "G4", 0)}}
+			groups["G4"].(map[string]any)["feeds"] = []any{feed(c, "ipv4", "G4", 1)}
+		},
+	} {
+		c := tree(t)
+		feed(c, "ipv4", "G4", 1)["included_in"] = []any{id("alt")}
+		end(c)
+		if got := all(c); len(got) != 1 || !strings.Contains(got[0], "which this section does not offer") {
+			t.Errorf("included in the alternate of a discontinued %s: faults %q", name, got)
+		}
+	}
+	c := tree(t) // a list and its alternate are contained in different ones
+	feed(c, "ipv4", "G4", 0)["included_in"], alternate(c)["included_in"] = []any{id("alt")}, []any{id("open")}
+	if got := all(c); len(got) > 0 {
+		t.Errorf("a feed in its alternate, and that in another feed: faults %q", got)
+	}
+	alternate(c)["included_in"] = []any{id("alt")}
+	if got := all(c); len(got) != 1 || got[0] != "ipv4/G4/Alt: included in itself" {
+		t.Errorf("an alternate in itself: faults %q", got)
+	}
+	c = tree(t)
+	feed(c, "dnsbl", "D", 0)["method"] = "magic"
+	if got := all(c); len(got) != 1 || got[0] != `dnsbl/D/Old: "magic" is not a method` {
+		t.Errorf("a fact of a DNSBL feed: faults %q", got)
+	}
+	c = tree(t) // the IPv4 and the IPv6 list of one source
+	one, two := feed(c, "ipv4", "G4", 1), feed(c, "ipv6", "G6", 0)
+	one["url"], one["included_in"], one["license"], two["license"] = two["url"], []any{id("keyed")}, "MIT", "MIT"
+	one["languages"], two["languages"] = []any{"nb", "da"}, []any{"da", "nb"}
+	one["categories"], two["categories"] = []any{"cat.ip.spam-mail", "cat.ip.attackers"}, []any{"cat.ip.attackers", "cat.ip.spam-mail"}
+	if got := all(c); len(got) > 0 {
+		t.Errorf("one source with the same facts, in different lists: faults %q", got)
+	}
+	two["license"] = "ISC"
+	if got := all(c); len(got) != 1 || got[0] != "https://page.example/: one source has the same facts everywhere" {
+		t.Errorf("one source with two licenses: faults %q", got)
+	}
+	c = tree(t)
+	alternate(c)["url"], feed(c, "ipv4", "G4", 0)["license"] = feed(c, "ipv4", "G4", 1)["url"], "MIT"
+	if got := all(c); len(got) != 1 || got[0] != "http://open.example/a.txt: one source has the same facts everywhere" {
+		t.Errorf("an alternate at the address of a feed with other facts: faults %q", got)
+	}
+	feed(c, "ipv4", "G4", 0)["categories"] = []any{"cat.ip.spam-mail"}
+	if got := all(c); len(got) != 1 || got[0] != "http://open.example/a.txt: one source has the same categories everywhere" {
+		t.Errorf("an alternate at the address of a feed with other categories: faults %q", got)
+	}
+	c = tree(t) // the same, with the alternate after the feed
+	page := feed(c, "ipv6", "G6", 0)
+	page["categories"] = []any{"cat.ip.spam-mail"}
+	page["alternate"] = []any{map[string]any{"id": id("late"), "header": "Late", "url": feed(c, "ipv4", "G4", 1)["url"]}}
+	if got := all(c); len(got) != 1 || got[0] != "http://open.example/a.txt: one source has the same categories everywhere" {
+		t.Errorf("a later alternate at the address of a feed with other categories: faults %q", got)
+	}
+	for key, value := range map[string]any{"method": "curated", "first_published": "2010", "first_published_url": at, "update_frequency": "P1D", "license": "MIT",
+		"license_url": at, "commercial_use": "yes", "languages": []any{"da"}} {
+		c := tree(t)
+		alternate(c)[key] = value
+		if got := all(c); !slices.Contains(got, "ipv4/G4/Alt: an alternate names no facts: it has those of its feed") {
+			t.Errorf("%s of an alternate: faults %q", key, got)
+		}
+	}
+}
+
+func TestFaultsOfTheCategoriesAreReported(t *testing.T) {
+	for want, change := range map[string]func(c *Categories){
+		`"cat.dnsbl.spam-mail" is not an ID for a category of ip`: func(c *Categories) { c.IP[1].ID = "cat.dnsbl.spam-mail" },
+		`"cat.ip.spam_mail" is not an ID for a category of ip`:    func(c *Categories) { c.IP[1].ID = "cat.ip.spam_mail" },
+		`"cat.ip.spam-" is not an ID for a category of ip`:        func(c *Categories) { c.IP[1].ID = "cat.ip.spam-" },
+		`"cat.ip.attackers" is the ID of two categories`:          func(c *Categories) { c.IP = append(c.IP, c.IP[0]) },
+		`cat.ip.spam-mail: the texts must be categories.ip.spam-mail.label and categories.ip.spam-mail.description`: func(c *Categories) {
+			c.IP[1].Label = c.IP[0].Label
+		},
+		`cat.dnsbl.ads: the texts must be categories.dnsbl.ads.label`: func(c *Categories) { c.DNSBL[0].Description.Key = "" },
+	} {
+		categories := testCategories()
+		change(categories)
+		if faults := Faults(parsed(t, tree(t)), categories, testScripts, testTexts()); !strings.Contains(strings.Join(faults, "\n"), want) {
+			t.Errorf("want a fault with %q, got %q", want, faults)
+		}
+	}
+}
+
+// See Categories.
+func TestTheCatalogHoldsNoCategories(t *testing.T) {
+	if _, err := parseCatalog([]byte(`{"categories": {"ip": []}}`)); err == nil {
+		t.Error("read a catalog with categories")
 	}
 }
 
@@ -217,6 +451,12 @@ func TestChangesNameEveryNewAddress(t *testing.T) {
 			delete(open(before), "id")
 			open(after)["url"] = "http://evil.example/a.txt"
 		}, []string{`URL: lists of the feed "open" (ipv4/G4/Open) move from "http://open.example/a.txt" to "http://evil.example/a.txt"`}},
+		"an ID that takes the place of a text one": {func(before, after map[string]any) {
+			open(before)["id"] = "open_text"
+			delete(open(before), "legacy_id")
+			open(after)["header"] = "Renamed"
+			open(after)["url"] = "http://evil.example/a.txt"
+		}, []string{`URL: lists of the feed "open" (ipv4/G4/Renamed) move from "http://open.example/a.txt" to "http://evil.example/a.txt"`}},
 		"another path, as hosts such as GitHub serve anyone's": {func(_, after map[string]any) {
 			open(after)["url"] = "http://open.example/evil/a.txt"
 		}, []string{`URL: lists of the feed "open" (ipv4/G4/Open) move from "http://open.example/a.txt" to "http://open.example/evil/a.txt"`}},
@@ -225,13 +465,14 @@ func TestChangesNameEveryNewAddress(t *testing.T) {
 			open(after)["url"] = "https://\u043epen.example/a.txt" // a Cyrillic o
 		}, []string{`URL: lists of the feed "open" (ipv4/G4/Renamed) move from "http://open.example/a.txt" to "https://\u043epen.example/a.txt"`}},
 		"the ID of another feed": {func(_, after map[string]any) {
-			open(after)["id"], alt(after)["id"] = "alt", "open"
+			open(after)["id"], alt(after)["id"] = id("alt"), id("open")
 		}, []string{
 			`URL: lists of the feed "alt" (ipv4/G4/Open) move from "https://alt.example/list" to "http://open.example/a.txt"`,
 			`URL: lists of the feed "open" (ipv4/G4/Alt) move from "http://open.example/a.txt" to "https://alt.example/list"`,
 		}},
 		"a new feed, and one that is back": {func(_, after map[string]any) {
-			open(after)["id"] = "new"
+			open(after)["id"] = id("new")
+			delete(open(after), "legacy_id")
 			feed(after, "dnsbl", "D", 0)["status"] = "back"
 		}, []string{
 			`NEW: the feed "new" (ipv4/G4/Open) is now offered and comes from "http://open.example/a.txt"`,
@@ -263,6 +504,10 @@ func TestChangesNameEveryNewAddress(t *testing.T) {
 	} {
 		before, after := tree(t), tree(t)
 		test.change(before, after)
+		for i := range test.want {
+			test.want[i] = withIDs(test.want[i])
+		}
+		slices.Sort(test.want)
 		if got := Changes(parsed(t, before), parsed(t, after)); !slices.Equal(got, test.want) {
 			t.Errorf("%s: changes = %q, want %q", name, got, test.want)
 		}
@@ -280,23 +525,66 @@ func TestLostNamesEveryIDThatIsGone(t *testing.T) {
 		t.Errorf("a renamed feed lost %q", got)
 	}
 	delete(feed(after, "ipv4", "G4", 0), "alternate")
-	feed(after, "ipv4", "G4", 1)["id"] = "page"
-	feed(after, "ipv6", "G6", 0)["id"] = "page6"
-	want := []string{`the ID "alt" of ipv4/G4/Alt is gone`, `the ID "open" of ipv4/G4/Open is gone`, `the ID "page" of ipv6/G6/Page is now of ipv4/G4/Renamed`}
+	feed(after, "ipv4", "G4", 1)["id"] = id("page")
+	feed(after, "ipv6", "G6", 0)["id"] = id("page6")
+	want := []string{withIDs(`the ID "alt" of ipv4/G4/Alt is gone`), withIDs(`the ID "open" of ipv4/G4/Open is gone`), withIDs(`the ID "page" of ipv6/G6/Page is now of ipv4/G4/Renamed`)}
 	if got := Lost(parsed(t, tree(t)), parsed(t, after)); !slices.Equal(got, want) {
 		t.Errorf("lost = %q, want %q", got, want)
 	}
 }
 
+// An upgrade finds the feeds of older lists by the legacy ID, however long after.
+func TestATextIDStaysAsTheLegacyID(t *testing.T) {
+	open := func(c map[string]any) map[string]any { return feed(c, "ipv4", "G4", 1) }
+	page := func(c map[string]any) map[string]any { return feed(c, "ipv6", "G6", 0) }
+	for name, test := range map[string]struct {
+		change func(before, after map[string]any)
+		want   []string
+	}{
+		"kept": {func(before, _ map[string]any) {
+			open(before)["id"] = "open_text"
+			delete(open(before), "legacy_id")
+		}, nil},
+		"dropped with the conversion": {func(before, after map[string]any) {
+			open(before)["id"] = "open_text"
+			delete(open(before), "legacy_id")
+			delete(open(after), "legacy_id")
+		}, []string{`the ID "open_text" of ipv4/G4/Open is gone`}},
+		"dropped later": {func(_, after map[string]any) { delete(open(after), "legacy_id") },
+			[]string{`the legacy ID "open_text" of ipv4/G4/Open is gone`}},
+		"changed later": {func(_, after map[string]any) { open(after)["legacy_id"] = "open_text2" },
+			[]string{`the legacy ID "open_text" of ipv4/G4/Open is gone`}},
+		"given to another feed later": {func(_, after map[string]any) {
+			delete(open(after), "legacy_id")
+			page(after)["legacy_id"] = "open_text"
+		}, []string{`the legacy ID "open_text" of ipv4/G4/Open is gone`}},
+	} {
+		before, after := tree(t), tree(t)
+		test.change(before, after)
+		if got := Lost(parsed(t, before), parsed(t, after)); !slices.Equal(got, test.want) {
+			t.Errorf("%s: lost = %q, want %q", name, got, test.want)
+		}
+	}
+}
+
 // The check of a pull request and the release both run this script.
-func TestAChangeThatLosesAFeedOrAScriptIsRefused(t *testing.T) {
+func TestAChangeThatLosesAFeedACategoryOrAScriptIsRefused(t *testing.T) {
+	write := func(dir string, categories *Categories) {
+		raw, err := json.Marshal(categories)
+		if err != nil || os.WriteFile(dir+"/categories.json", raw, 0o600) != nil {
+			t.Fatal("cannot write the categories")
+		}
+	}
 	for name, change := range map[string]func(c map[string]any, dir string){
-		"":     func(c map[string]any, _ string) { feed(c, "ipv4", "G4", 1)["url"] = "https://new.example/a%0Ab" },
-		"open": func(c map[string]any, _ string) { feed(c, "ipv4", "G4", 1)["id"] = "other" },
+		"":         func(c map[string]any, _ string) { feed(c, "ipv4", "G4", 1)["url"] = "https://new.example/a%0Ab" },
+		id("open"): func(c map[string]any, _ string) { feed(c, "ipv4", "G4", 1)["id"] = id("other") },
 		"dnsbl_post_pfB_D.star": func(_ map[string]any, dir string) {
 			if err := os.Remove(dir + "/scripts/dnsbl_post_pfB_D.star"); err != nil {
 				t.Fatal(err)
 			}
+		},
+		"cat.ip.spam-mail": func(_ map[string]any, dir string) {
+			write(dir, &Categories{IP: testCategories().IP[:1], DNSBL: testCategories().DNSBL})
 		},
 		"ip_pre_pfB_Page.star": func(_ map[string]any, dir string) {
 			if err := os.Rename(dir+"/scripts/ip_pre_pfB_Page.star", dir+"/scripts/ip_pre_pfB_New.star"); err != nil {
@@ -321,16 +609,17 @@ func TestAChangeThatLosesAFeedOrAScriptIsRefused(t *testing.T) {
 			if err := os.WriteFile(dir+"/feeds.json", raw, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if out, err := run("sh", "-c", "git add feeds.json scripts && git -c user.name=t -c user.email=t@t.example commit -qm t"); err != nil {
+			if out, err := run("sh", "-c", "git add feeds.json categories.json scripts && git -c user.name=t -c user.email=t@t.example commit -qm t"); err != nil {
 				t.Fatalf("%v: %s", err, out)
 			}
 		}
 		if out, err := exec.Command("sh", "-c", `cp go.mod *.go page.html list-changes.sh "$0"`, dir).CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
-		if out, err := run("sh", "-c", "git init -q && mkdir scripts && echo a >scripts/ip_pre_pfB_Page.star && echo b >scripts/dnsbl_post_pfB_D.star && echo c >scripts/common_pfB_x.star"); err != nil {
+		if out, err := run("sh", "-c", "git init -q && git -c user.name=t -c user.email=t@t.example commit -q --allow-empty -m first && mkdir scripts && echo a >scripts/ip_pre_pfB_Page.star && echo b >scripts/dnsbl_post_pfB_D.star && echo c >scripts/common_pfB_x.star"); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
+		write(dir, testCategories())
 		commit(tree(t))
 		c := tree(t)
 		change(c, dir)
@@ -343,7 +632,10 @@ func TestAChangeThatLosesAFeedOrAScriptIsRefused(t *testing.T) {
 			t.Errorf("the loss of %q: %v, %s", name, err, out)
 		}
 		if name == "" {
-			const line = `URL: lists of the feed "open" (ipv4/G4/Open) move from "http://open.example/a.txt" to "https://new.example/a`
+			if out, err := run("./list-changes.sh", "HEAD~2"); err != nil { // before the files were there
+				t.Errorf("without former files: %v, %s", err, out)
+			}
+			line := withIDs(`URL: lists of the feed "open" (ipv4/G4/Open) move from "http://open.example/a.txt" to "https://new.example/a`)
 			summary, err := os.ReadFile(dir + "/summary")
 			if err != nil || !strings.Contains(string(summary), line+`%0Ab"`) {
 				t.Errorf("summary = %s, %v", summary, err)
@@ -425,11 +717,12 @@ func TestAReleaseIsSignedAndHoldsTheRepository(t *testing.T) {
 		t.Fatalf("the public key does not accept the signature %q (%v, %v)", line, err, keyErr)
 	}
 	var got struct {
-		Format  int
-		Version string
-		Catalog any
-		Scripts map[string]string
-		Texts   map[string]map[string]string
+		Format     int
+		Version    string
+		Catalog    any
+		Categories any
+		Scripts    map[string]string
+		Texts      map[string]map[string]string
 	}
 	if err := json.Unmarshal(payload, &got); err != nil {
 		t.Fatal(err)
@@ -442,6 +735,13 @@ func TestAReleaseIsSignedAndHoldsTheRepository(t *testing.T) {
 	var catalog any
 	if err := json.Unmarshal(raw, &catalog); err != nil {
 		t.Fatal(err)
+	}
+	var categories any
+	if raw, err := os.ReadFile("categories.json"); err != nil || json.Unmarshal(raw, &categories) != nil {
+		t.Fatalf("cannot read the categories (%v)", err)
+	}
+	if !bytes.Contains(payload, []byte(`"categories":{"ip":[{"id":`)) || !reflect.DeepEqual(got.Categories, categories) {
+		t.Errorf("the bundle's categories are %v, not the repository's", got.Categories)
 	}
 	files, err := os.ReadDir("scripts")
 	if err != nil {
@@ -474,17 +774,94 @@ func TestNothingIsSignedWithoutTheKeyThatCoreKnows(t *testing.T) {
 	}
 }
 
+// Each GUI shows what the feed and the alternate say themselves, and the setup wizard adds feeds without a look at their status.
+func TestAnExperimentalFeedSaysSoEverywhere(t *testing.T) {
+	group := func(c map[string]any, section, g string) map[string]any {
+		return c[section].(map[string]any)[g].(map[string]any)
+	}
+	keyed := func(c map[string]any) map[string]any { return feed(c, "ipv4", "G4", 0) }
+	open := func(c map[string]any) map[string]any { return feed(c, "ipv4", "G4", 1) }
+	alt := func(c map[string]any) map[string]any { return keyed(c)["alternate"].([]any)[0].(map[string]any) }
+	note := func(to map[string]any) {
+		info, _ := to["info"].([]any)
+		to["info"] = append(info, map[string]any{"i18n": "feeds.shared.experimental"})
+	}
+	experimental := func(feed map[string]any) {
+		feed["status"] = "experimental"
+		note(feed)
+	}
+	warning := []any{map[string]any{"i18n": "feeds.shared.experimental", "warning": true}}
+	for name, c := range map[string]struct {
+		change func(c map[string]any)
+		want   string // none when it may be released
+	}{
+		"a feed":                                {func(c map[string]any) { experimental(open(c)) }, ""},
+		"a feed and its alternate":              {func(c map[string]any) { experimental(keyed(c)); experimental(alt(c)) }, ""},
+		"a feed with a discontinued alternate":  {func(c map[string]any) { experimental(keyed(c)); alt(c)["status"] = "discontinued" }, ""},
+		"a feed with an alternate without them": {func(c map[string]any) { experimental(keyed(c)) }, "ipv4/G4/Alt: an alternate of an experimental feed is experimental, or discontinued with a note of its own"},
+		"an alternate without the note": {func(c map[string]any) { experimental(keyed(c)); alt(c)["status"] = "experimental" },
+			`ipv4/G4/Alt: an experimental feed, and no other, has the note {"i18n": "feeds.shared.experimental"}`},
+		"a feed without the note": {func(c map[string]any) { open(c)["status"] = "experimental" },
+			`ipv4/G4/Open: an experimental feed, and no other, has the note {"i18n": "feeds.shared.experimental"}`},
+		"a feed whose note is a warning": {func(c map[string]any) { // which the page puts before the sentence
+			open(c)["status"], open(c)["info"] = "experimental", warning
+		}, "ipv4/G4/Open: the note feeds.shared.experimental is not a warning"},
+		"the note as a warning without the status": {func(c map[string]any) { open(c)["info"] = warning },
+			`ipv4/G4/Open: an experimental feed, and no other, has the note {"i18n": "feeds.shared.experimental"}`},
+		"the note of a group as a warning": {func(c map[string]any) {
+			g := group(c, "ipv4", "G4")
+			g["info"] = append(g["info"].([]any), warning...)
+		}, "ipv4/G4: a group is discontinued or has no status, and is never experimental"},
+		"a feed with a discontinued alternate without a note": {func(c map[string]any) { // the page would show the sentence there
+			experimental(keyed(c))
+			alt(c)["status"], alt(c)["info"] = "discontinued", nil
+			open(c)["info"] = []any{map[string]any{"i18n": "alt"}} // still used
+		}, "ipv4/G4/Alt: an alternate of an experimental feed is experimental, or discontinued with a note of its own"},
+		"an alternate of a feed that the wizard adds": {func(c map[string]any) { // it adds no alternate
+			experimental(alt(c))
+			c["ipv4"] = map[string]any{"PRI1": group(c, "ipv4", "G4")}
+		}, ""},
+		"the note without the status": {func(c map[string]any) { note(open(c)) },
+			`ipv4/G4/Open: an experimental feed, and no other, has the note {"i18n": "feeds.shared.experimental"}`},
+		"a group":             {func(c map[string]any) { group(c, "ipv4", "G4")["status"] = "experimental" }, "ipv4/G4: a group is discontinued or has no status, and is never experimental"},
+		"the note of a group": {func(c map[string]any) { note(group(c, "ipv4", "G4")) }, "ipv4/G4: a group is discontinued or has no status, and is never experimental"},
+		"an unknown status":   {func(c map[string]any) { open(c)["status"] = "Experimental" }, `ipv4/G4/Open: "Experimental" is not a status`},
+		"one of an alternate": {func(c map[string]any) { alt(c)["status"] = "gone" }, `ipv4/G4/Alt: "gone" is not a status`},
+		"one in a discontinued group": {func(c map[string]any) {
+			group(c, "ipv6", "G6")["status"], feed(c, "ipv6", "G6", 0)["status"] = "discontinued", "gone"
+		}, `ipv6/G6/Page: "gone" is not a status`},
+		"a feed that the wizard adds": {func(c map[string]any) {
+			experimental(open(c))
+			c["ipv4"] = map[string]any{"PRI1": group(c, "ipv4", "G4")}
+		}, "ipv4/PRI1/Open: the setup wizard adds feeds of this group, so none is experimental"},
+		"a DNSBL feed that the wizard adds": {func(c map[string]any) {
+			experimental(feed(c, "dnsbl", "D", 0))
+			c["dnsbl"] = map[string]any{"ADs_Basic": group(c, "dnsbl", "D")}
+			feed(c, "dnsbl", "ADs_Basic", 0)["url"] = "https://old.example/"
+		}, "dnsbl/ADs_Basic/Old: the setup wizard adds feeds of this group, so none is experimental"},
+	} {
+		tree := tree(t)
+		c.change(tree)
+		if got := strings.Join(Faults(parsed(t, tree), testCategories(), testScripts, testTexts()), "\n"); got != c.want {
+			t.Errorf("%s: want %q, got %q", name, c.want, got)
+		}
+	}
+}
+
 func TestLoadRefusesAFaultAndAFileFromOutsideTheCheckout(t *testing.T) {
-	const good = `{"ipv4": {"G": {"description": {"i18n": "g"}, "feeds": [{"id": "a4", "header": "A", "url": "https://a.example/"}]}},
-	  "ipv6": {"G": {"description": {"i18n": "g"}, "feeds": [{"id": "a6", "header": "A", "url": "https://a.example/"}]}},
-	  "dnsbl": {"G": {"description": {"i18n": "g"}, "feeds": [{"id": "a", "header": "A", "url": "https://a.example/"}]}}}`
+	good := withIDs(`{"ipv4": {"G": {"description": {"i18n": "g"}, "feeds": [{"id": "a4", "categories": ["cat.ip.a"], "header": "A", "url": "https://a.example/"}]}},
+	  "ipv6": {"G": {"description": {"i18n": "g"}, "feeds": [{"id": "a6", "categories": ["cat.ip.a"], "header": "A", "url": "https://a.example/"}]}},
+	  "dnsbl": {"G": {"description": {"i18n": "g"}, "feeds": [{"id": "a", "categories": ["cat.dnsbl.a"], "header": "A", "url": "https://a.example/"}]}}}`)
+	categories := `{"ip": [{"id": "cat.ip.a", "label": {"i18n": "categories.ip.a.label"}, "description": {"i18n": "categories.ip.a.description"}}], "dnsbl": [{"id": "cat.dnsbl.a", "label": {"i18n": "categories.dnsbl.a.label"}, "description": {"i18n": "categories.dnsbl.a.description"}}]}`
+	texts := `{"g": "G", "feeds.shared.experimental": "E", "categories.ip.a.label": "A", "categories.ip.a.description": "A", "categories.dnsbl.a.label": "A", "categories.dnsbl.a.description": "A"}`
 	outside := filepath.Join(t.TempDir(), "outside")
 	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	load := func(catalog, texts, link string, locales ...string) error {
 		dir := t.TempDir()
-		if os.Mkdir(filepath.Join(dir, "scripts"), 0o700) != nil || os.WriteFile(filepath.Join(dir, "feeds.json"), []byte(catalog), 0o600) != nil {
+		if os.Mkdir(filepath.Join(dir, "scripts"), 0o700) != nil || os.WriteFile(filepath.Join(dir, "feeds.json"), []byte(catalog), 0o600) != nil ||
+			os.WriteFile(filepath.Join(dir, "categories.json"), []byte(categories), 0o600) != nil {
 			t.Fatal("cannot write the checkout")
 		}
 		if os.Mkdir(filepath.Join(dir, "i18n"), 0o700) != nil {
@@ -501,13 +878,13 @@ func TestLoadRefusesAFaultAndAFileFromOutsideTheCheckout(t *testing.T) {
 		_, err := Load(dir)
 		return err
 	}
-	if err := load(good, `{"g": "G"}`, ""); err != nil {
+	if err := load(good, texts, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := load(strings.Replace(good, "https://a.example/", "ftp://a.example/", 1), `{"g": "G"}`, ""); err == nil {
+	if err := load(strings.Replace(good, "https://a.example/", "ftp://a.example/", 1), texts, ""); err == nil {
 		t.Error("loaded a catalog with a fault")
 	}
-	if err := load(good, `{"g": "G"}`, "notes.star"); err == nil {
+	if err := load(good, texts, "notes.star"); err == nil {
 		t.Error("loaded a script from outside the checkout")
 	}
 	if err := load(good, `{"g": "x", "g": "y"}`, ""); err == nil || !strings.Contains(err.Error(), "i18n/en.json") {
@@ -516,7 +893,11 @@ func TestLoadRefusesAFaultAndAFileFromOutsideTheCheckout(t *testing.T) {
 	if err := load(good, "null", ""); err == nil || !strings.Contains(err.Error(), "i18n/en.json is not") {
 		t.Errorf("loaded a text file without an object: %v", err)
 	}
-	if err := load(good, `{"g": "G"}`, "", "en"); err == nil {
+	if err := load(good, texts, "", "en"); err == nil {
 		t.Error("loaded two files for one locale")
+	}
+	categories = strings.Replace(categories, `"dnsbl"`, `"DNSBL"`, 1)
+	if err := load(good, texts, ""); err == nil || !strings.Contains(err.Error(), "categories.json") {
+		t.Errorf("loaded categories with an unknown key: %v", err)
 	}
 }
