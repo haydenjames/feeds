@@ -568,16 +568,26 @@
 					"header":	"SFS_Toxic"
 				},
 				{
+					"status":	"experimental",
 					"feed":		"Vetter",
 					"website":	"https://vetter.sh/",
 					"contact":	"mailto:contact@vetter.sh",
 					"url":		"https://vetter.sh/lists/vetter-all-7d.v4.txt",
 					"info": [
+						{"i18n": "feeds.shared.experimental"},
 						{"i18n": "feeds.ipv4.PRI3.Vetter.info.1"},
-						{"i18n": "feeds.ipv4.PRI3.Vetter.info.2"}
+						{"i18n": "feeds.ipv4.PRI3.Vetter.info.2", "warning": true}
 					],
 					"delist":	"mailto:delist@vetter.sh",
-					"id":		"vetter",
+					"id":		"5cc96c82-837f-40a5-9257-6b1547d18431",
+					"categories":	["cat.ip.attackers"],
+					"method":	"automatic",
+					"first_published":	"< 2026-12-19",
+					"first_published_url":	"https://github.com/vetter-sh/vetter/tree/8f862c109dd375a9d41fd161fd8ce3901b706be3",
+					"update_frequency":	"PT1H",
+					"license":	"custom",
+					"license_url":	"https://vetter.sh/terms.html",
+					"commercial_use":	"yes",
 					"header":	"Vetter"
 				},
 				{
